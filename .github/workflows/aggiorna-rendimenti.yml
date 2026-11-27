@@ -1,0 +1,202 @@
+# BUY ORDER · aggiornamento quotidiano dei rendimenti 2 e 10 anni di GBP, JPY e NZD
+# Scarica i file ufficiali di Bank of England, Ministero delle Finanze giapponese e RBNZ
+# e salva dati/rendimenti.json, che la dashboard legge dal browser.
+name: Aggiorna rendimenti
+
+on:
+  schedule:
+    - cron: '41 6 * * *'    # 06:41 UTC
+    - cron: '47 16 * * *'   # 16:47 UTC
+  workflow_dispatch:         # pulsante "Run workflow" per lanciarlo a mano
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aggiorna-rendimenti
+  cancel-in-progress: false
+
+jobs:
+  aggiorna:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Installa openpyxl
+        run: pip install openpyxl==3.1.5
+
+      - name: Scarica i dati dalle fonti ufficiali
+        run: |
+          python - <<'PY'
+          import datetime as dt, io, json, os, sys, time, urllib.request, zipfile
+          import openpyxl
+
+          UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'Accept': '*/*'}
+          URL = {
+              'boe': os.environ.get('URL_BOE', 'https://www.bankofengland.co.uk/-/media/boe/files/statistics/yield-curves/latest-yield-curve-data.zip'),
+              'mof': os.environ.get('URL_MOF', 'https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/jgbcme.csv'),
+              'mof_hist': os.environ.get('URL_MOF_HIST', 'https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/historical/jgbcme_all.csv'),
+              'rbnz': os.environ.get('URL_RBNZ', 'https://www.rbnz.govt.nz/-/media/project/sites/rbnz/files/statistics/series/b/b2/hb2-daily-close.xlsx'),
+          }
+          OUT = os.environ.get('OUT', 'dati/rendimenti.json')
+          KEEP_DAYS = 450
+          TODAY = dt.date.today()
+          FROM = (TODAY - dt.timedelta(days=KEEP_DAYS)).isoformat()
+
+
+          def get(url):
+              err = None
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=90) as r:
+                          return r.read()
+                  except Exception as e:
+                      err = e
+                      time.sleep(5 * (i + 1))
+              raise RuntimeError(f'{url}: {err}')
+
+
+          def as_date(v):
+              if isinstance(v, dt.datetime): return v.date().isoformat()
+              if isinstance(v, dt.date): return v.isoformat()
+              if isinstance(v, (int, float)) and 20000 < v < 80000: return (dt.date(1899, 12, 30) + dt.timedelta(days=int(round(v)))).isoformat()
+              return None
+
+
+          def num(v):
+              try:
+                  f = float(v)
+                  return f if f == f else None
+              except (TypeError, ValueError):
+                  return None
+
+
+          def boe_curve(xlsx_bytes, tenors):
+              wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True, data_only=True)
+              name = next((n for n in wb.sheetnames if 'spot curve' in n.lower() and 'short' not in n.lower()), None)
+              if not name: raise RuntimeError('foglio "spot curve" non trovato')
+              rows = list(wb[name].iter_rows(values_only=True))
+              yrs = next((r for r in rows if r and isinstance(r[0], str) and 'years' in r[0].lower()), None)
+              if not yrs: raise RuntimeError('riga delle scadenze non trovata')
+              cols = []
+              for t in tenors:
+                  c = next((i for i, v in enumerate(yrs) if i > 0 and num(v) is not None and abs(num(v) - t) < 1e-6), None)
+                  if c is None: raise RuntimeError(f'scadenza {t} anni non trovata')
+                  cols.append(c)
+              out = [[] for _ in tenors]
+              for r in rows:
+                  d = as_date(r[0]) if r else None
+                  if not d: continue
+                  for k, c in enumerate(cols):
+                      v = num(r[c]) if c < len(r) else None
+                      if v is not None: out[k].append([d, round(v, 3)])
+              return out
+
+
+          def src_boe():
+              z = zipfile.ZipFile(io.BytesIO(get(URL['boe'])))
+              nom = next(n for n in z.namelist() if 'nominal' in n.lower() and n.lower().endswith('.xlsx'))
+              n2, n10 = boe_curve(z.read(nom), [2, 10])
+              res = {'GBP_2Y': n2, 'GBP_10Y': n10}
+              real = next((n for n in z.namelist() if 'real' in n.lower() and n.lower().endswith('.xlsx')), None)
+              if real:
+                  try: res['GBP_10Y_R'] = boe_curve(z.read(real), [10])[0]
+                  except Exception as e: print('BoE reale 10a:', e)
+              return res
+
+
+          def mof_csv(text):
+              rows = [[c.strip() for c in l.split(',')] for l in text.splitlines()]
+              h = next((r for r in rows if r and r[0] == 'Date'), None)
+              if not h: raise RuntimeError('intestazione MoF non trovata')
+              i2, i10 = h.index('2Y'), h.index('10Y')
+              out = {'JPY_2Y': [], 'JPY_10Y': []}
+              for r in rows:
+                  p = r[0].split('/') if r else []
+                  if len(p) != 3 or not all(x.isdigit() for x in p): continue
+                  d = f'{int(p[0]):04d}-{int(p[1]):02d}-{int(p[2]):02d}'
+                  for k, i in (('JPY_2Y', i2), ('JPY_10Y', i10)):
+                      v = num(r[i]) if i < len(r) else None
+                      if v is not None: out[k].append([d, v])
+              return out
+
+
+          def src_mof():
+              cur = mof_csv(get(URL['mof']).decode('utf-8', 'replace'))
+              try: hist = mof_csv(get(URL['mof_hist']).decode('utf-8', 'replace'))
+              except Exception as e: print('MoF storico:', e); hist = {'JPY_2Y': [], 'JPY_10Y': []}
+              return {k: hist[k] + cur[k] for k in cur}
+
+
+          def src_rbnz():
+              wb = openpyxl.load_workbook(io.BytesIO(get(URL['rbnz'])), read_only=True, data_only=True)
+              for ws in wb.worksheets:
+                  rows = list(ws.iter_rows(values_only=True))
+                  ids = next((r for r in rows if r and isinstance(r[0], str) and r[0].strip().lower() == 'series id'), None)
+                  if ids: break
+              else:
+                  raise RuntimeError('riga "Series Id" non trovata')
+              ids = [str(x).strip() if x is not None else '' for x in ids]
+              def col(code):
+                  if code not in ids: raise RuntimeError(f'serie {code} non trovata')
+                  i = ids.index(code)
+                  out = []
+                  for r in rows:
+                      d = as_date(r[0]) if r else None
+                      v = num(r[i]) if d and i < len(r) else None
+                      if v is not None: out.append([d, v])
+                  return out
+              res = {'NZD_2Y': col('INM.DG102.NZZCF'), 'NZD_10Y': col('INM.DG110.NZZCF')}
+              try: res['NZD_10Y_R'] = col('INM.DG29.NS3509ZC')
+              except Exception as e: print('RBNZ reale 10a:', e)
+              return res
+
+
+          def merge(old, new):
+              m = {d: v for d, v in old}
+              for d, v in new: m[d] = v
+              return [[d, m[d]] for d in sorted(m) if d >= FROM and d <= (TODAY + dt.timedelta(days=1)).isoformat()]
+
+
+          def main():
+              try:
+                  with open(OUT) as f: db = json.load(f)
+              except (FileNotFoundError, json.JSONDecodeError):
+                  db = {}
+              serie, fonti = db.get('serie', {}), db.get('fonti', {})
+              now = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%MZ')
+              ok = 0
+              for key, fn in (('boe', src_boe), ('mof', src_mof), ('rbnz', src_rbnz)):
+                  try:
+                      res = fn()
+                      if not any(res.values()): raise RuntimeError('nessun dato')
+                      for k, pts in res.items(): serie[k] = merge(serie.get(k, []), pts)
+                      last = max(p[0] for k, pts in res.items() if not k.endswith('_R') for p in pts)
+                      fonti[key] = {'ok': True, 'ultimo_dato': last, 'controllato': now}
+                      ok += 1
+                      print(f'{key}: ok, ultimo dato {last}')
+                  except Exception as e:
+                      prev = fonti.get(key, {})
+                      fonti[key] = {'ok': False, 'errore': str(e)[:300], 'controllato': now, 'ultimo_dato': prev.get('ultimo_dato')}
+                      print(f'{key}: ERRORE {e}')
+              os.makedirs(os.path.dirname(OUT) or '.', exist_ok=True)
+              with open(OUT, 'w') as f:
+                  json.dump({'aggiornato': now, 'fonti': fonti, 'serie': serie}, f, separators=(',', ':'))
+              if ok == 0: sys.exit('nessuna fonte raggiungibile')
+
+
+          main()
+          PY
+
+      - name: Salva dati/rendimenti.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add dati/rendimenti.json
+          git diff --cached --quiet || git commit -m "Rendimenti aggiornati $(date -u +%Y-%m-%d)"
+          git push
